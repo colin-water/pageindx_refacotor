@@ -1,0 +1,14 @@
+version: '3.8'
+
+services:
+  pageindex-service:
+    build: .
+    container_name: pageindex_microservice
+    ports:
+      - "${PORT:-8001}:8001"
+    env_file:
+      - .env
+    volumes:
+      # 将宿主机的 ./data 目录挂载到容器内，持久化生成的 JSON 树索引
+      - /Users/macbook//PageIndex/data:/app/data
+    restart: unless-stopped

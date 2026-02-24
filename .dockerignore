@@ -1,0 +1,9 @@
+.git
+.gitignore
+.gitattributes
+tests/
+cookbook/
+tutorials/
+README.md
+CHANGELOG.md
+LICENSE
