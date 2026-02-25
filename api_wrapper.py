@@ -4,11 +4,16 @@ import json
 import uvicorn
 from tempfile import NamedTemporaryFile
 import tiktoken
-
+import openai
 from openai import AsyncOpenAI
 import json
 import os
-
+from tenacity import (
+    retry,
+    wait_exponential,
+    stop_after_attempt,
+    retry_if_exception_type,
+)
 from fastapi.responses import StreamingResponse
 
 # 拦截原本的获取 tokenizer 方法
@@ -33,6 +38,21 @@ app = FastAPI(title="PageIndex MD-to-Tree Service")
 os.makedirs("data/indices", exist_ok=True)
 
 
+# 捕获 OpenAI 抛出的网络错误或限流错误进行重试
+# 初始等待 2 秒，最多等待 10 秒，最大重试 5 次
+@retry(
+    wait=wait_exponential(multiplier=1, min=2, max=10),
+    stop=stop_after_attempt(5),
+    retry=retry_if_exception_type(
+        (openai.APIConnectionError, openai.RateLimitError, openai.InternalServerError)
+    ),
+)
+async def safe_llm_call(client, messages, temperature=0.1, stream=False):
+    return await client.chat.completions.create(
+        model="deepseek-chat", messages=messages, temperature=temperature, stream=stream
+    )
+
+
 @app.post("/build_index")
 async def build_index(file: UploadFile = File(...), doc_id: str = Form(...)):
     if not file.filename.lower().endswith((".md", ".markdown")):
@@ -50,14 +70,17 @@ async def build_index(file: UploadFile = File(...), doc_id: str = Form(...)):
         # 使用你期望的 deepseek-chat 模型，其他参数保持与官方一致
         tree_structure = await md_to_tree(
             md_path=temp_path,
-            if_thinning=False,  # 是否对树进行“瘦身”（删减冗余节点）
-            min_token_threshold=5000,
-            if_add_node_summary="yes",  # 让 LLM 生成每个节点的摘要
-            summary_token_threshold=200,
-            model="deepseek-chat",  # 强制指定为 DeepSeek 模型
-            if_add_doc_description="no",
-            if_add_node_text="yes",  # 建议在 MD 中设为 yes，保留原始文本
-            if_add_node_id="yes",
+            model="deepseek-chat",
+            # --- 结构控制 ---
+            if_thinning=False,  # 不开启瘦身，保留完整的 Markdown 标题层级
+            min_token_threshold=5000,  # 即使不开启，占位即可
+            # --- 内容生成控制 ---
+            if_add_node_summary="yes",  # 开启摘要（给寻路用）
+            summary_token_threshold=150,  # 正文超过 150 个词的章节才生成摘要，省 Token
+            if_add_doc_description="no",  # 暂不需要全文总结
+            # --- RAG 必需的数据留存 ---
+            if_add_node_text="yes",  # 极其重要：保留原文本给后续的 LLM 用
+            if_add_node_id="yes",  # 极其重要：生成寻路坐标
         )
 
         # 3. 将生成的结构保存为 JSON
@@ -131,10 +154,9 @@ async def retrieve_context_for_llm(doc_id: str = Form(...), question: str = Form
 仅回复ID数字，用逗号分隔。如果没有，回复NONE。
 大纲：\n{chr(10).join(nodes_summary)}"""
 
-    search_response = await client.chat.completions.create(
-        model="deepseek-chat",
+    search_response = await safe_llm_call(
+        client=client,
         messages=[{"role": "user", "content": search_prompt}],
-        temperature=0.1,
     )
 
     selected_ids_str = search_response.choices[0].message.content.strip()
@@ -199,10 +221,9 @@ async def query_index_stream(doc_id: str = Form(...), question: str = Form(...))
 仅回复ID数字，用逗号分隔。如果没有，回复NONE。
 大纲：\n{chr(10).join(nodes_summary)}"""
 
-    search_response = await client.chat.completions.create(
-        model="deepseek-chat",
+    search_response = await safe_llm_call(
+        client=client,
         messages=[{"role": "user", "content": search_prompt}],
-        temperature=0.1,
     )
     selected_ids_str = search_response.choices[0].message.content.strip()
     selected_ids = [
@@ -225,8 +246,8 @@ async def query_index_stream(doc_id: str = Form(...), question: str = Form(...))
         answer_prompt = f"请基于以下提取的文档章节内容，详尽回答用户的问题。\n文档内容：\n{retrieved_texts}\n\n问题：{question}"
 
         # 开启流式请求 stream=True
-        stream_response = await client.chat.completions.create(
-            model="deepseek-chat",
+        stream_response = await safe_llm_call(
+            client=client,
             messages=[{"role": "user", "content": answer_prompt}],
             temperature=0.3,
             stream=True,
